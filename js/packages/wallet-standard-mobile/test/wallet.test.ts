@@ -647,6 +647,94 @@ describe('LocalSolanaMobileWalletAdapterWallet', () => {
         );
     });
 
+    it('can disable the request deadline for a slow approval', async () => {
+        vi.useFakeTimers();
+        try {
+            const mobileWallet = createMobileWallet();
+            let approve!: (authorization: ReturnType<typeof createMwaAuthorization>) => void;
+            mobileWallet.authorize.mockReturnValueOnce(new Promise((resolve) => (approve = resolve)));
+            const { wallet } = createLocalWallet({ requestTimeoutMs: 0 });
+            const close = vi.fn();
+            mockStartScenario.mockResolvedValue({ close, wallet: Promise.resolve(mobileWallet) });
+            const connecting = wallet.features[StandardConnect].connect();
+            await vi.advanceTimersByTimeAsync(300_000);
+            expect(mobileWallet.authorize).toHaveBeenCalledTimes(1);
+            expect(close).not.toHaveBeenCalled();
+            approve(createMwaAuthorization(Uint8Array.of(1)));
+            await expect(connecting).resolves.toMatchObject({ accounts: [expect.anything()] });
+            expect(close).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('closes an unanswered send without retrying and allows a fresh request', async () => {
+        vi.useFakeTimers();
+        try {
+            const mobileWallet = createMobileWallet();
+            const { wallet } = createLocalWallet();
+            const close = vi.fn();
+            mockStartScenario.mockResolvedValue({ close, wallet: Promise.resolve(mobileWallet) });
+            await wallet.features[StandardConnect].connect();
+            close.mockClear();
+            mobileWallet.signAndSendTransactions.mockReturnValueOnce(new Promise(() => {}));
+            const send = () =>
+                getSignAndSendFeature(wallet).signAndSendTransaction({
+                    account: wallet.accounts[0],
+                    chain: SOLANA_MAINNET_CHAIN,
+                    transaction: Uint8Array.of(1),
+                });
+            const timedOut = expect(send()).rejects.toMatchObject({
+                cause: { code: 'ERROR_SESSION_TIMEOUT' },
+                message: expect.stringContaining('outcome unknown'),
+            });
+            await vi.advanceTimersByTimeAsync(119_999);
+            expect(close).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1);
+            await timedOut;
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(mobileWallet.signAndSendTransactions).toHaveBeenCalledTimes(1);
+
+            mobileWallet.signTransactions.mockResolvedValue({ signed_payloads: [encodeBytes(Uint8Array.of(2))] });
+            await expect(
+                getSignTransactionFeature(wallet).signTransaction({
+                    account: wallet.accounts[0],
+                    transaction: Uint8Array.of(2),
+                }),
+            ).resolves.toEqual([{ signedTransaction: Uint8Array.of(2) }]);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not sign after a reauthorization reply arrives past the configured deadline', async () => {
+        vi.useFakeTimers();
+        try {
+            const mobileWallet = createMobileWallet();
+            const { authorizationCache, wallet } = createLocalWallet({ requestTimeoutMs: 500 });
+            mockStartScenario.mockResolvedValue({ close: vi.fn(), wallet: Promise.resolve(mobileWallet) });
+            await wallet.features[StandardConnect].connect();
+            authorizationCache.set.mockClear();
+            let approve!: (authorization: ReturnType<typeof createMwaAuthorization>) => void;
+            mobileWallet.authorize.mockReturnValueOnce(new Promise((resolve) => (approve = resolve)));
+            const timedOut = expect(
+                getSignTransactionFeature(wallet).signTransaction({
+                    account: wallet.accounts[0],
+                    transaction: Uint8Array.of(1),
+                }),
+            ).rejects.toThrow('outcome unknown');
+            await vi.advanceTimersByTimeAsync(500);
+            await timedOut;
+            approve(createMwaAuthorization(Uint8Array.of(9)));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(authorizationCache.set).not.toHaveBeenCalled();
+            expect(mobileWallet.signTransactions).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('connects, and signs after reauthorizing, even when the authorization cache write fails', async () => {
         const mobileWallet = createMobileWallet();
         const { authorizationCache, wallet } = createLocalWallet();
@@ -1760,10 +1848,12 @@ describe('RemoteSolanaMobileWalletAdapterWallet', () => {
 function createLocalWallet({
     cachedAuthorization,
     nostrRelay,
+    requestTimeoutMs,
     onWalletNotFound = vi.fn<WalletNotFoundHandler>().mockResolvedValue(undefined),
 }: {
     cachedAuthorization?: Authorization;
     nostrRelay?: string;
+    requestTimeoutMs?: number;
     onWalletNotFound?: WalletNotFoundHandler;
 } = {}) {
     const authorizationCache = createAuthorizationCache(cachedAuthorization);
@@ -1780,6 +1870,7 @@ function createLocalWallet({
         chains: [SOLANA_MAINNET_CHAIN],
         chainSelector,
         nostrRelay,
+        requestTimeoutMs,
         onWalletNotFound,
     });
 

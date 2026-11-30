@@ -8,12 +8,13 @@ import {
 } from './getIsSupported.js';
 import {
     LocalSolanaMobileWalletAdapterWallet,
+    type LocalSolanaMobileWalletAdapterWalletConfig,
     RemoteSolanaMobileWalletAdapterWallet,
-    SolanaMobileWalletAdapterWalletConfig,
 } from './wallet.js';
 
 export function registerMwa(
-    config: SolanaMobileWalletAdapterWalletConfig & ({ remoteHostAuthority?: string } | { nostrRelay: string }),
+    config: Omit<LocalSolanaMobileWalletAdapterWalletConfig, 'nostrRelay'> &
+        ({ remoteHostAuthority?: string } | { nostrRelay: string }),
 ) {
     if (typeof window === 'undefined') {
         console.warn(`MWA not registered: no window object`);

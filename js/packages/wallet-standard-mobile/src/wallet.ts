@@ -89,6 +89,8 @@ const DEFAULT_FEATURES = [
     SolanaSignIn,
 ] as const;
 const LOCAL_NOSTR_WALLET_CONNECTION_TIMEOUT = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const REQUEST_TIMEOUT_MESSAGE = 'Timed out waiting for a wallet response; request outcome unknown';
 
 /**
  * Waits for the wallet to join a local association made over a Nostr relay. Over localhost, the protocol
@@ -96,22 +98,41 @@ const LOCAL_NOSTR_WALLET_CONNECTION_TIMEOUT = 30_000;
  * or not the wallet ever joins, so that timeout never fires. Fails the same way after the same time.
  */
 function waitForLocalNostrWallet<T>(wallet: Promise<T>): Promise<T> {
+    return withTimeout(wallet, LOCAL_NOSTR_WALLET_CONNECTION_TIMEOUT, 'Timed out waiting for the wallet to connect');
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
-        wallet,
+        promise,
         new Promise<never>((_, reject) => {
             timer = setTimeout(
                 () =>
                     reject(
                         new SolanaMobileWalletAdapterError(
                             SolanaMobileWalletAdapterErrorCode.ERROR_SESSION_TIMEOUT,
-                            'Timed out waiting for the wallet to connect',
+                            message,
                         ),
                     ),
-                LOCAL_NOSTR_WALLET_CONNECTION_TIMEOUT,
+                timeoutMs,
             );
         }),
     ]).finally(() => clearTimeout(timer));
+}
+
+function withRequestTimeout(wallet: MobileWallet, timeoutMs: number): MobileWallet {
+    if (!timeoutMs) return wallet;
+    return new Proxy(wallet, {
+        get(target, property, receiver) {
+            const member = Reflect.get(target, property, receiver);
+            if (typeof member !== 'function') return member;
+            return (...args: unknown[]) => withTimeout(member.apply(target, args), timeoutMs, REQUEST_TIMEOUT_MESSAGE);
+        },
+    });
+}
+
+function isSessionTimeout(error: unknown): boolean {
+    return error instanceof SolanaMobileWalletAdapterError && error.code === 'ERROR_SESSION_TIMEOUT';
 }
 
 function rejectOnAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -197,6 +218,7 @@ export interface SolanaMobileWalletAdapterWalletConfig {
 
 export interface LocalSolanaMobileWalletAdapterWalletConfig extends SolanaMobileWalletAdapterWalletConfig {
     nostrRelay?: string;
+    requestTimeoutMs?: number;
 }
 
 export interface NostrSolanaMobileWalletAdapterWalletConfig extends SolanaMobileWalletAdapterWalletConfig {
@@ -231,6 +253,7 @@ export class LocalSolanaMobileWalletAdapterWallet
     #optionalFeatures: SolanaSignAndSendTransactionFeature | SolanaSignTransactionFeature;
     #onWalletNotFound: (mobileWalletAdapter: SolanaMobileWalletAdapterWallet) => Promise<void>;
     #nostrRelay: string | undefined;
+    readonly #requestTimeoutMs: number;
     /** Aborted by `disconnect()` to end a Local Network Access permission flow still on screen. */
     #connectionAbortController = new AbortController();
 
@@ -296,7 +319,12 @@ export class LocalSolanaMobileWalletAdapterWallet
         chainSelector = createDefaultChainSelector(),
         onWalletNotFound = createDefaultWalletNotFoundHandler(),
         nostrRelay,
+        requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     }: LocalSolanaMobileWalletAdapterWalletConfig) {
+        if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 0 || requestTimeoutMs > 2_147_483_647) {
+            throw new RangeError('requestTimeoutMs must be an integer between 0 and 2147483647');
+        }
+        this.#requestTimeoutMs = requestTimeoutMs;
         this.#authorizationCache = authorizationCache;
         this.#appIdentity = appIdentity;
         this.#chains = chains;
@@ -496,6 +524,7 @@ export class LocalSolanaMobileWalletAdapterWallet
                 capabilities,
             };
         } catch (e) {
+            if (isSessionTimeout(e)) throw e;
             this.#disconnect();
             throw new Error(getErrorMessage(e), { cause: e });
         }
@@ -563,7 +592,7 @@ export class LocalSolanaMobileWalletAdapterWallet
                 if (cancelOnDisconnect && this.#connectionGeneration !== currentConnectionGeneration) {
                     throw connectionCancelledError();
                 }
-                return await callback(connectedWallet);
+                return await callback(withRequestTimeout(connectedWallet, this.#requestTimeoutMs));
             } finally {
                 // Close even when a request fails or is declined, so the wallet isn't left waiting.
                 loadingSpinner.close();
@@ -573,6 +602,7 @@ export class LocalSolanaMobileWalletAdapterWallet
             loadingSpinner.close();
             if (this.#connectionGeneration !== currentConnectionGeneration) {
                 if (cancelOnDisconnect) throw connectionCancelledError();
+                if (isSessionTimeout(e)) throw e;
                 await new Promise(() => {}); // Never resolve.
             }
             if (
